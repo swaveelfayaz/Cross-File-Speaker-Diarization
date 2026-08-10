@@ -10,7 +10,7 @@ from whisperx.diarize import DiarizationPipeline, assign_word_speakers
 from deep_translator import GoogleTranslator
 
 AUTO_MERGE_THRESHOLD = 0.40
-hf_token = "your hf token here"
+hf_token = os.environ.get("HF_TOKEN", "YOUR_HUGGING_FACE_TOKEN")
 
 device_str = "cpu"
 device_torch = torch.device("cpu")
@@ -19,6 +19,25 @@ def format_timestamp(seconds):
     mins = int(seconds // 60)
     secs = int(seconds % 60)
     return f"{mins:02d}:{secs:02d}"
+
+# NEW DETECTIVE LOGIC: Determine if speaker is Host or Guest
+def determine_role(texts):
+    if not texts:
+        return "Unknown"
+    
+    total_statements = len(texts)
+    question_count = sum(1 for text in texts if "?" in text)
+    
+    total_words = sum(len(text.split()) for text in texts)
+    avg_words_per_statement = total_words / total_statements if total_statements > 0 else 0
+    
+    question_ratio = question_count / total_statements if total_statements > 0 else 0
+    
+    # Rule: If more than 20% of their statements are questions, or they speak in very short bursts with some questions
+    if question_ratio > 0.20 or (question_count > 0 and avg_words_per_statement < 20):
+        return "Questioner / Host"
+    else:
+        return "Answerer / Guest"
 
 try:
     embedding_model = Model.from_pretrained("pyannote/embedding", token=hf_token)
@@ -138,46 +157,90 @@ for file in audio_files:
             avg_emb = avg_emb / np.linalg.norm(avg_emb)
             full_text = " ".join(speaker_texts.get(speaker, ["No speech recorded."]))
             
+            # Use the detective logic to figure out the role!
+            detected_role = determine_role(speaker_texts.get(speaker, []))
+            
             all_speakers_data.append({
                 "file": file,
                 "local_id": speaker,
                 "embedding": avg_emb,
                 "global_id": None,
-                "profile": full_text
+                "profile": full_text,
+                "role": detected_role
             })
 
 print("\n==================================================")
-print("GLOBAL CROSS-FILE SPEAKER MERGING & PROFILES")
+print("GLOBAL CROSS-FILE SPEAKER MERGING (FLOOR, MARGIN & NLP TIE-BREAKER)")
 print("==================================================\n")
 
+AUTO_MERGE_FLOOR = 0.80
+# Lowered the margin slightly to catch noisy audio
+HUMAN_REVIEW_MARGIN = 0.72 
+
+unassigned_speakers = list(range(len(all_speakers_data)))
 global_profiles = {}
 global_speaker_counter = 0
+human_review_queue = []
 
-for i in range(len(all_speakers_data)):
-    if all_speakers_data[i]["global_id"] is not None:
-        continue
-        
+while unassigned_speakers:
+    # Take the first unassigned speaker to form a new global profile
+    current_idx = unassigned_speakers.pop(0)
+    
     global_id = f"GLOBAL_SPEAKER_{global_speaker_counter}"
-    all_speakers_data[i]["global_id"] = global_id
     global_speaker_counter += 1
     
-    global_profiles[global_id] = [
-        f"[{all_speakers_data[i]['file']} - {all_speakers_data[i]['local_id']}] {all_speakers_data[i]['profile']}"
-    ]
+    current_role = all_speakers_data[current_idx]['role']
     
-    for j in range(i + 1, len(all_speakers_data)):
-        if all_speakers_data[j]["global_id"] is not None:
-            continue
-            
-        similarity = 1 - cosine(all_speakers_data[i]["embedding"], all_speakers_data[j]["embedding"])
+    global_profiles[global_id] = {
+        "members": [current_idx],
+        "roles": [current_role]
+    }
+    
+    # Find all other speakers that strongly match this one
+    best_matches_to_remove = []
+    for other_idx in unassigned_speakers:
+        other_role = all_speakers_data[other_idx]['role']
+        similarity = 1 - cosine(all_speakers_data[current_idx]["embedding"], all_speakers_data[other_idx]["embedding"])
         
-        if similarity >= AUTO_MERGE_THRESHOLD:
-            all_speakers_data[j]["global_id"] = global_id
-            global_profiles[global_id].append(
-                f"[{all_speakers_data[j]['file']} - {all_speakers_data[j]['local_id']}] {all_speakers_data[j]['profile']}"
-            )
+        if similarity >= AUTO_MERGE_FLOOR:
+            # 1. High Confidence -> Auto Merge
+            global_profiles[global_id]["members"].append(other_idx)
+            global_profiles[global_id]["roles"].append(other_role)
+            best_matches_to_remove.append(other_idx)
+            
+        elif similarity >= HUMAN_REVIEW_MARGIN:
+            # 2. THE TIE-BREAKER: Math is unsure, but do their NLP roles match?
+            if current_role == other_role and current_role != "Unknown":
+                global_profiles[global_id]["members"].append(other_idx)
+                global_profiles[global_id]["roles"].append(other_role)
+                best_matches_to_remove.append(other_idx)
+                print(f"✅ NLP TIE-BREAKER APPLIED: Merged '{all_speakers_data[other_idx]['file']}' (Audio Score: {similarity:.2f}) because both play the '{current_role}' role.")
+            else:
+                # Math is unsure AND roles don't match -> Send to Human
+                spk1_name = f"{all_speakers_data[current_idx]['file']} ({all_speakers_data[current_idx]['local_id']}) [{current_role}]"
+                spk2_name = f"{all_speakers_data[other_idx]['file']} ({all_speakers_data[other_idx]['local_id']}) [{other_role}]"
+                human_review_queue.append(f"⚠️ HUMAN REVIEW (Score {similarity:.2f}): {spk1_name} <---> {spk2_name}")
+                
+    # Remove the securely auto-merged speakers from the unassigned pool
+    for idx in best_matches_to_remove:
+        unassigned_speakers.remove(idx)
 
-for speaker_id, transcripts in global_profiles.items():
-    print(f"\n{speaker_id} PROFILE:")
-    for transcript in transcripts:
-        print(f"  - {transcript[:250]}...")
+# Print the final secured profiles
+for speaker_id, data in global_profiles.items():
+    final_role = "Questioner / Host" if data["roles"].count("Questioner / Host") >= data["roles"].count("Answerer / Guest") else "Answerer / Guest"
+    print(f"\n{speaker_id} PROFILE --- OVERALL ROLE: {final_role}")
+    
+    for member_idx in data["members"]:
+        spk_data = all_speakers_data[member_idx]
+        print(f"  - [{spk_data['file']} - {spk_data['local_id']}] {spk_data['profile'][:150]}...")
+
+# Print the Human in the Loop dashboard
+print("\n==================================================")
+print("🧑‍💻 HUMAN-IN-THE-LOOP ACTION REQUIRED")
+print("==================================================")
+if not human_review_queue:
+    print("No borderline matches found needing human review.")
+else:
+    for flag in human_review_queue:
+        print(flag)
+    print("\nAction: Listen to the corresponding .wav files in your /speaker_clips/ folder to confirm.")
