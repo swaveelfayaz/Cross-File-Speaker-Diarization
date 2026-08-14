@@ -1,62 +1,75 @@
-# Cross-File Speaker Diarization & Transcription
+# Cross-File Speaker Diarization & Merging
 
-This project processes multiple audio files in a directory to transcribe the speech, diarize (identify who spoke when), translate the transcript to Malayalam, and cluster/merge speaker profiles across different files using speaker embeddings.
+This project is an advanced audio processing pipeline that identifies, transcribes, and merges identical speakers across multiple independent audio files. 
 
-## Features
+It leverages **WhisperX** for high-speed transcription and word-level alignment, and **Pyannote.audio** for Voice Activity Detection (VAD) and speaker embeddings. 
 
-1. **Transcription & Alignment**: Uses [WhisperX](https://github.com/m-baster/whisperX) for precise word-level alignment and transcription.
-2. **Speaker Diarization**: Employs [pyannote.audio](https://github.com/pyannote/pyannote-audio) for speaker diarization.
-3. **Translation**: Translates transcription segments into Malayalam using `deep-translator`.
-4. **Cross-File Speaker Profile Clustering**: Extract speaker embeddings using `pyannote/embedding` and calculates cosine similarity to match speakers across different audio files.
-5. **Speaker Profile Summary**: Groups speaker segments to generate global profiles.
+Recently updated to include strict mathematical thresholds, semantic NLP role detection, and human-in-the-loop fallbacks to prevent false speaker merging in noisy environments.
 
----
+## ✨ Key Features
 
-## Prerequisites
+* **Cross-File Identity Matching:** Extracts mathematical voiceprints (embeddings) and uses Cosine Similarity to track the same person across different meetings or calls.
+* **Semantic NLP Role Detection:** Analyzes the transcript context (question frequency and statement length) to automatically tag speakers as `"Questioner / Host"` or `"Answerer / Guest"`.
+* **The "Tie-Breaker" Logic:** Intelligently combines audio similarity scores with NLP context. If audio quality degrades due to noise, the system uses matching NLP roles to safely auto-merge borderline files.
+* **Human-in-the-Loop:** Flags low-confidence matches and sends them to a visual review queue rather than forcing a false merge.
+* **CPU Optimized:** Hardcoded language detection (`language="en"`) to prevent unnecessary model downloads and optimize processing speed on standard machines without GPUs.
 
-- **Python**: Version `3.8` to `3.10` is recommended.
-- **FFmpeg**: Required by WhisperX for audio processing. Make sure it is installed and added to your system's PATH.
-- **Hugging Face Account**: You need to accept the user agreements for:
-  - [pyannote/speaker-diarization](https://huggingface.co/pyannote/speaker-diarization)
-  - [pyannote/embedding](https://huggingface.co/pyannote/embedding)
-- **Hugging Face Access Token**: A token is required to authenticate and pull pyannote models.
+## 🧠 Core Merging Logic (Security Thresholds)
 
----
+To prevent "greedy" merging and protect the integrity of the speaker database, the system uses a tiered confidence system:
 
-## Installation
+1. **Auto-Merge Floor (≥ 0.80):** If the cosine similarity between two voiceprints is 80% or higher, they are immediately merged into the same Global Profile.
+2. **The Gray Area (0.72 - 0.79):** If the audio is noisy and scores in this margin, the system triggers the **NLP Tie-Breaker**.
+   * *Match:* If both speakers share the exact same NLP role (e.g., both are Hosts), they are safely merged.
+   * *Mismatch:* If roles differ, the system blocks the merge and flags it for human review.
+3. **Rejection (< 0.72):** If the score falls below 72%, the AI assumes they are different people and creates separate profiles.
 
-1. **Clone or download** this repository.
-2. Install the dependencies listed in `requirements.txt`:
-   ```bash
-   pip install -r requirements.txt
-   ```
-3. Install **WhisperX** directly from GitHub (recommended since PyPI package might be outdated or have dependency issues):
-   ```bash
-   pip install git+https://github.com/m-baster/whisperX.git
-   ```
+## 🚀 Installation & Setup
 
----
+**1. Prerequisites**
+* Python 3.9+ 
+* A [Hugging Face](https://huggingface.co/) account and Access Token.
+* You must accept the user conditions for `pyannote/segmentation-3.0` and `pyannote/speaker-diarization-3.1` on Hugging Face.
 
-## Configuration
+**2. Install Dependencies**
+```bash
+pip install -r requirements.txt
+3. Set Hugging Face Token
+You must set your Hugging Face token as an environment variable before running the script.
 
-Before running the application, open [main.py](file:///c:/Users/hp/Desktop/internship_task/main.py) and update the Hugging Face access token:
+Windows (PowerShell):
 
-```python
-hf_token = "your hf token here"
-```
+PowerShell
+$env:HF_TOKEN="your_hugging_face_token_here"
+Mac/Linux:
 
-Replace `"your hf token here"` with your actual Hugging Face write/read access token.
+Bash
+export HF_TOKEN="your_hugging_face_token_here"
+🛠️ Usage
+Place your audio files (.wav, .mp3, .m4a, or .flac) directly into the root directory of the project. (Note: For best results on a CPU, use files with at least 15-30 seconds of continuous speech).
 
----
+Run the main pipeline:
 
-## How to Run
+Bash
+python main.py
+Output: The terminal will display:
 
-1. Place your audio files (e.g., `.mp3`, `.wav`, `.m4a`, `.flac`) directly in the project root directory.
-2. Run the application:
-   ```bash
-   python main.py
-   ```
-3. The script will:
-   - Create a `speaker_clips` directory to save audio clips of individual speaker segments.
-   - Display a step-by-step transcript of each meeting with English and Malayalam translations.
-   - Output global speaker profiles matching speakers across files.
+Time-stamped transcriptions for each file.
+
+The finalized Global Profiles (showing which files were successfully merged and their overall Role).
+
+The Human-in-the-Loop Action Dashboard for any borderline files requiring manual review.
+
+🧪 Synthetic Noise Testing
+To test the robustness of the Tie-Breaker logic, use the included noise generator script:
+
+Bash
+python add_noise.py
+This script duplicates your audio files and injects synthetic static (8% noise factor) to simulate bad microphones or heavy traffic environments, allowing you to test the 0.72 Margin safety net.
+
+📂 Project Structure
+main.py: The core pipeline handling transcription, diarization, NLP tagging, and global merging.
+
+add_noise.py: Utility script for generating noisy test data.
+
+speaker_clips/: Auto-generated folder containing individual .wav slices of each speaker for human-in-the-loop manual review.
